@@ -1,18 +1,14 @@
-import io
 import json
-import sqlite3
 import time
-from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
-from pathlib import Path
 
 import pandas as pd
 import streamlit as st
+from supabase import Client, create_client
 
 # ---------------------------------------------------------------------------
 # Configuración general del plan
 # ---------------------------------------------------------------------------
-DB_PATH = Path(__file__).parent / "mis_3_frentes.db"
 LIMA_TZ = timezone(timedelta(hours=-5))  # Perú no usa horario de verano
 
 PLAN_START = date(2026, 12, 18)
@@ -64,7 +60,7 @@ SKILL_WEIGHTS = {
     },
 }
 
-DEFAULT_SKILL_RATE = 0.03  # Puntos de habilidad repartidos por minuto real registrado
+DEFAULT_SKILL_RATE = 0.03
 
 MISSED_REASONS = [
     "Sin especificar",
@@ -98,6 +94,28 @@ MESES_CORTOS = [
     "jul", "ago", "sep", "oct", "nov", "dic",
 ]
 
+STARTER_TASKS = [
+    {"week_num": 1, "front": "Inglés", "title": "Audio de 2 min sin guion sobre un tema de tu día", "due_date": "2026-12-18", "est_min": 10, "done": 0, "note": ""},
+    {"week_num": 1, "front": "Trabajo · SIEVERT", "title": "Elegir el primer manual/equipo prioritario a memorizar", "due_date": "2026-12-18", "est_min": 15, "done": 0, "note": ""},
+    {"week_num": 1, "front": "Tesis", "title": "Listar errores o dudas urgentes del exoesqueleto por impacto", "due_date": "2026-12-19", "est_min": 30, "done": 0, "note": ""},
+    {"week_num": 1, "front": "Inglés", "title": "Sesión de Tandem o práctica oral usando frases del audio", "due_date": "2026-12-19", "est_min": 15, "done": 0, "note": ""},
+    {"week_num": 2, "front": "Trabajo · SIEVERT", "title": "Esquema en papel de 1 sección del manual y marcar omisiones", "due_date": "2026-12-21", "est_min": 20, "done": 0, "note": ""},
+    {"week_num": 2, "front": "Tesis", "title": "Corregir error prioritario #1 (yo primero, contraste después)", "due_date": "2026-12-22", "est_min": 40, "done": 0, "note": ""},
+    {"week_num": 2, "front": "Trabajo · SIEVERT", "title": "Codificar parámetros o códigos clave con Sistema Mayor", "due_date": "2026-12-23", "est_min": 15, "done": 0, "note": ""},
+    {"week_num": 2, "front": "Tesis", "title": "Defensa oral de 2 min sin leer explicando la mejora hecha", "due_date": "2026-12-24", "est_min": 10, "done": 0, "note": ""},
+    {"week_num": 2, "front": "Inglés", "title": "3 audios sin guion y repaso de 5 frases útiles completas", "due_date": "2026-12-26", "est_min": 25, "done": 0, "note": ""},
+]
+
+DEFAULT_TIMER_ROW = {
+    "id": 1,
+    "front": "Inglés",
+    "mode": "countdown",
+    "target_sec": 25 * 60,
+    "running": 0,
+    "start_epoch": 0.0,
+    "accumulated_sec": 0.0,
+}
+
 
 def today_lima() -> date:
     return datetime.now(LIMA_TZ).date()
@@ -127,201 +145,149 @@ def fmt_mmss(seconds: float) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Capa de base de datos SQLite
+# Capa de base de datos Supabase
 # ---------------------------------------------------------------------------
-@contextmanager
-def get_conn():
-    conn = sqlite3.connect(DB_PATH, timeout=10)
-    conn.row_factory = sqlite3.Row
-    try:
-        yield conn
-        conn.commit()
-    finally:
-        conn.close()
-
-
-def init_db() -> None:
-    with get_conn() as conn:
-        conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS daily_logs (
-                log_date TEXT NOT NULL,
-                front TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'pendiente',
-                reason TEXT NOT NULL DEFAULT '',
-                note TEXT NOT NULL DEFAULT '',
-                PRIMARY KEY (log_date, front)
-            );
-
-            CREATE TABLE IF NOT EXISTS sessions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                log_date TEXT NOT NULL,
-                front TEXT NOT NULL,
-                minutes REAL NOT NULL,
-                note TEXT NOT NULL DEFAULT '',
-                created_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS tasks (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                week_num INTEGER NOT NULL,
-                front TEXT NOT NULL,
-                title TEXT NOT NULL,
-                due_date TEXT NOT NULL,
-                est_min INTEGER NOT NULL DEFAULT 20,
-                done INTEGER NOT NULL DEFAULT 0,
-                note TEXT NOT NULL DEFAULT ''
-            );
-
-            CREATE TABLE IF NOT EXISTS improvements (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                log_date TEXT NOT NULL,
-                front TEXT NOT NULL,
-                text TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS timer_state (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                front TEXT NOT NULL,
-                mode TEXT NOT NULL,
-                target_sec INTEGER NOT NULL,
-                running INTEGER NOT NULL,
-                start_epoch REAL NOT NULL,
-                accumulated_sec REAL NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS config (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
-            """
+@st.cache_resource
+def get_supabase() -> Client:
+    if "SUPABASE_URL" not in st.secrets or "SUPABASE_KEY" not in st.secrets:
+        st.error(
+            "Faltan las claves de Supabase en Secrets. Configura SUPABASE_URL y "
+            "SUPABASE_KEY en Manage app → Settings → Secrets."
         )
-
-        # Estado inicial del cronómetro
-        cur = conn.execute("SELECT COUNT(*) FROM timer_state WHERE id = 1")
-        if cur.fetchone()[0] == 0:
-            conn.execute(
-                """
-                INSERT INTO timer_state (id, front, mode, target_sec, running, start_epoch, accumulated_sec)
-                VALUES (1, ?, 'countdown', ?, 0, 0.0, 0.0)
-                """,
-                ("Inglés", 25 * 60),
-            )
-
-        # Configuración por defecto
-        default_cfg = {
-            "targets": json.dumps(DEFAULT_TARGETS),
-            "skill_baselines": json.dumps(DEFAULT_SKILL_BASELINES),
-            "skill_rate": json.dumps(DEFAULT_SKILL_RATE),
-        }
-        for k, v in default_cfg.items():
-            conn.execute(
-                "INSERT OR IGNORE INTO config (key, value) VALUES (?, ?)",
-                (k, v),
-            )
-
-        # Semilla inicial de pendientes (solo una vez)
-        seeded = conn.execute(
-            "SELECT value FROM config WHERE key = 'seeded_v1'"
-        ).fetchone()
-        if not seeded:
-            starter_tasks = [
-                (1, "Inglés", "Audio de 2 min sin guion sobre un tema de tu día", "2026-12-18", 10),
-                (1, "Trabajo · SIEVERT", "Elegir el primer manual/equipo prioritario a memorizar", "2026-12-18", 15),
-                (1, "Tesis", "Listar errores o dudas urgentes del exoesqueleto por impacto", "2026-12-19", 30),
-                (1, "Inglés", "Sesión de Tandem o práctica oral usando frases del audio", "2026-12-19", 15),
-                (2, "Trabajo · SIEVERT", "Esquema en papel de 1 sección del manual y marcar omisiones", "2026-12-21", 20),
-                (2, "Tesis", "Corregir error prioritario #1 (yo primero, contraste después)", "2026-12-22", 40),
-                (2, "Trabajo · SIEVERT", "Codificar parámetros o códigos clave con Sistema Mayor", "2026-12-23", 15),
-                (2, "Tesis", "Defensa oral de 2 min sin leer explicando la mejora hecha", "2026-12-24", 10),
-                (2, "Inglés", "3 audios sin guion y repaso de 5 frases útiles completas", "2026-12-26", 25),
-            ]
-            conn.executemany(
-                """
-                INSERT INTO tasks (week_num, front, title, due_date, est_min, done)
-                VALUES (?, ?, ?, ?, ?, 0)
-                """,
-                starter_tasks,
-            )
-            conn.execute(
-                "INSERT OR REPLACE INTO config (key, value) VALUES ('seeded_v1', '1')"
-            )
+        st.stop()
+    url = str(st.secrets["SUPABASE_URL"]).strip()
+    key = str(st.secrets["SUPABASE_KEY"]).strip()
+    return create_client(url, key)
 
 
-def get_config(key: str, default):
-    with get_conn() as conn:
-        row = conn.execute("SELECT value FROM config WHERE key = ?", (key,)).fetchone()
-    if not row:
-        return default
-    return json.loads(row["value"])
-
-
-def set_config(key: str, value) -> None:
-    with get_conn() as conn:
-        conn.execute(
-            "INSERT OR REPLACE INTO config (key, value) VALUES (?, ?)",
-            (key, json.dumps(value)),
-        )
-
-
-def get_daily_log(d: date, front: str) -> dict:
-    with get_conn() as conn:
-        row = conn.execute(
-            "SELECT * FROM daily_logs WHERE log_date = ? AND front = ?",
-            (d.isoformat(), front),
-        ).fetchone()
-    if row:
-        return dict(row)
+def load_snapshot(sb: Client) -> dict:
     return {
-        "log_date": d.isoformat(),
-        "front": front,
-        "status": "pendiente",
-        "reason": "",
-        "note": "",
+        "logs": sb.table("daily_logs").select("*").execute().data or [],
+        "sessions": (
+            sb.table("sessions")
+            .select("*")
+            .order("log_date", desc=True)
+            .order("id", desc=True)
+            .execute()
+            .data
+            or []
+        ),
+        "tasks": (
+            sb.table("tasks")
+            .select("*")
+            .order("done")
+            .order("due_date")
+            .order("id")
+            .execute()
+            .data
+            or []
+        ),
+        "improvements": (
+            sb.table("improvements")
+            .select("*")
+            .order("log_date", desc=True)
+            .order("id", desc=True)
+            .execute()
+            .data
+            or []
+        ),
+        "config": sb.table("config").select("*").execute().data or [],
+        "timer": sb.table("timer_state").select("*").eq("id", 1).execute().data or [],
     }
 
 
-def upsert_daily_log(d: date, front: str, status: str, reason: str = "", note: str = "") -> None:
-    with get_conn() as conn:
-        conn.execute(
-            """
-            INSERT INTO daily_logs (log_date, front, status, reason, note)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(log_date, front) DO UPDATE SET
-                status = excluded.status,
-                reason = excluded.reason,
-                note = excluded.note
-            """,
-            (d.isoformat(), front, status, reason, note),
-        )
+def ensure_defaults(sb: Client, snap: dict) -> dict:
+    changed = False
+
+    if not snap["timer"]:
+        sb.table("timer_state").upsert(DEFAULT_TIMER_ROW, on_conflict="id").execute()
+        changed = True
+
+    cfg_map = {r["key"]: r["value"] for r in snap["config"]}
+    default_cfg = {
+        "targets": json.dumps(DEFAULT_TARGETS),
+        "skill_baselines": json.dumps(DEFAULT_SKILL_BASELINES),
+        "skill_rate": json.dumps(DEFAULT_SKILL_RATE),
+    }
+    for k, v in default_cfg.items():
+        if k not in cfg_map:
+            sb.table("config").upsert({"key": k, "value": v}, on_conflict="key").execute()
+            changed = True
+
+    if "seeded_v1" not in cfg_map:
+        sb.table("tasks").insert(STARTER_TASKS).execute()
+        sb.table("config").upsert({"key": "seeded_v1", "value": "1"}, on_conflict="key").execute()
+        changed = True
+
+    if changed:
+        return load_snapshot(sb)
+    return snap
 
 
-def minutes_by_date_front(d: date, front: str) -> float:
-    with get_conn() as conn:
-        row = conn.execute(
-            "SELECT COALESCE(SUM(minutes), 0) AS total FROM sessions WHERE log_date = ? AND front = ?",
-            (d.isoformat(), front),
-        ).fetchone()
-    return float(row["total"])
+def set_config(sb: Client, key: str, value) -> None:
+    sb.table("config").upsert(
+        {"key": key, "value": json.dumps(value)},
+        on_conflict="key",
+    ).execute()
 
 
-def add_session(d: date, front: str, minutes: float, note: str, targets: dict) -> str:
+def upsert_daily_log(
+    sb: Client, d: date, front: str, status: str, reason: str = "", note: str = ""
+) -> None:
+    sb.table("daily_logs").upsert(
+        {
+            "log_date": d.isoformat(),
+            "front": front,
+            "status": status,
+            "reason": reason,
+            "note": note,
+        },
+        on_conflict="log_date,front",
+    ).execute()
+
+
+def add_session(
+    sb: Client, d: date, front: str, minutes: float, note: str, targets: dict
+) -> str:
     now_str = datetime.now(LIMA_TZ).strftime("%Y-%m-%d %H:%M")
-    with get_conn() as conn:
-        conn.execute(
-            """
-            INSERT INTO sessions (log_date, front, minutes, note, created_at)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (d.isoformat(), front, round(minutes, 1), note.strip(), now_str),
-        )
+    sb.table("sessions").insert(
+        {
+            "log_date": d.isoformat(),
+            "front": front,
+            "minutes": round(float(minutes), 1),
+            "note": note.strip(),
+            "created_at": now_str,
+        }
+    ).execute()
 
-    total_today = minutes_by_date_front(d, front)
-    current = get_daily_log(d, front)
+    sess_rows = (
+        sb.table("sessions")
+        .select("minutes")
+        .eq("log_date", d.isoformat())
+        .eq("front", front)
+        .execute()
+        .data
+        or []
+    )
+    total_today = sum(float(r["minutes"]) for r in sess_rows)
+
+    log_rows = (
+        sb.table("daily_logs")
+        .select("*")
+        .eq("log_date", d.isoformat())
+        .eq("front", front)
+        .execute()
+        .data
+        or []
+    )
+    current = (
+        log_rows[0]
+        if log_rows
+        else {"status": "pendiente", "reason": "", "note": ""}
+    )
+
     base_m = targets[front]["base"]
     min_m = targets[front]["min"]
-
     new_status = current["status"]
     if total_today >= base_m:
         new_status = "base"
@@ -329,50 +295,13 @@ def add_session(d: date, front: str, minutes: float, note: str, targets: dict) -
         new_status = "minimo"
 
     if new_status != current["status"]:
-        merged_note = note.strip() or current["note"]
-        upsert_daily_log(d, front, new_status, "", merged_note)
+        merged_note = note.strip() or current.get("note", "")
+        upsert_daily_log(sb, d, front, new_status, "", merged_note)
     return new_status
 
 
-def fetch_all_logs() -> pd.DataFrame:
-    with get_conn() as conn:
-        return pd.read_sql_query("SELECT * FROM daily_logs", conn)
-
-
-def fetch_all_sessions() -> pd.DataFrame:
-    with get_conn() as conn:
-        return pd.read_sql_query(
-            "SELECT * FROM sessions ORDER BY log_date DESC, id DESC", conn
-        )
-
-
-def fetch_tasks(week_num: int | None = None) -> pd.DataFrame:
-    with get_conn() as conn:
-        if week_num is None:
-            return pd.read_sql_query(
-                "SELECT * FROM tasks ORDER BY done ASC, due_date ASC, id ASC", conn
-            )
-        return pd.read_sql_query(
-            "SELECT * FROM tasks WHERE week_num = ? ORDER BY done ASC, due_date ASC, id ASC",
-            conn,
-            params=(week_num,),
-        )
-
-
-def fetch_improvements() -> pd.DataFrame:
-    with get_conn() as conn:
-        return pd.read_sql_query(
-            "SELECT * FROM improvements ORDER BY log_date DESC, id DESC", conn
-        )
-
-
-def get_timer_state() -> dict:
-    with get_conn() as conn:
-        row = conn.execute("SELECT * FROM timer_state WHERE id = 1").fetchone()
-    return dict(row)
-
-
 def save_timer_state(
+    sb: Client,
     front: str,
     mode: str,
     target_sec: int,
@@ -380,27 +309,27 @@ def save_timer_state(
     start_epoch: float,
     accumulated_sec: float,
 ) -> None:
-    with get_conn() as conn:
-        conn.execute(
-            """
-            UPDATE timer_state
-            SET front = ?, mode = ?, target_sec = ?, running = ?, start_epoch = ?, accumulated_sec = ?
-            WHERE id = 1
-            """,
-            (front, mode, int(target_sec), int(running), float(start_epoch), float(accumulated_sec)),
-        )
+    sb.table("timer_state").upsert(
+        {
+            "id": 1,
+            "front": front,
+            "mode": mode,
+            "target_sec": int(target_sec),
+            "running": int(running),
+            "start_epoch": float(start_epoch),
+            "accumulated_sec": float(accumulated_sec),
+        },
+        on_conflict="id",
+    ).execute()
 
 
-def compute_streak(today: date) -> int:
-    """Racha de días activos (lun–sáb) con al menos 1 frente en mínimo o base."""
-    logs_df = fetch_all_logs()
+def compute_streak(logs_df: pd.DataFrame, today: date) -> int:
     active_ok = set()
     if not logs_df.empty:
         ok_df = logs_df[logs_df["status"].isin(["minimo", "base"])]
         active_ok = set(ok_df["log_date"].tolist())
 
     cursor = today
-    # Si hoy todavía está en cero, no rompe la racha que traías hasta ayer
     if cursor.isoformat() not in active_ok:
         cursor = cursor - timedelta(days=1)
 
@@ -417,10 +346,10 @@ def compute_streak(today: date) -> int:
     return streak
 
 
-def compute_skill_scores(baselines: dict, rate: float) -> pd.DataFrame:
-    sessions_df = fetch_all_sessions()
+def compute_skill_scores(
+    sessions_df: pd.DataFrame, baselines: dict, rate: float
+) -> pd.DataFrame:
     gained = {s: 0.0 for s in SKILLS}
-
     if not sessions_df.empty:
         by_front = sessions_df.groupby("front")["minutes"].sum().to_dict()
         for front, mins in by_front.items():
@@ -444,13 +373,11 @@ def compute_skill_scores(baselines: dict, rate: float) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def find_missed_items(today: date) -> list[dict]:
-    """Días activos pasados (desde PLAN_START hasta ayer) que quedaron pendientes o en 'falto'."""
+def find_missed_items(logs_df: pd.DataFrame, today: date) -> list[dict]:
     end_check = min(today - timedelta(days=1), PLAN_END)
     if end_check < PLAN_START:
         return []
 
-    logs_df = fetch_all_logs()
     status_map = {}
     if not logs_df.empty:
         for _, r in logs_df.iterrows():
@@ -459,7 +386,7 @@ def find_missed_items(today: date) -> list[dict]:
     missed = []
     cursor = end_check
     while cursor >= PLAN_START:
-        if cursor.weekday() != 6:  # Saltar domingo
+        if cursor.weekday() != 6:
             iso = cursor.isoformat()
             for front in FRONTS:
                 st_val, reason = status_map.get((iso, front), ("pendiente", ""))
@@ -477,67 +404,94 @@ def find_missed_items(today: date) -> list[dict]:
     return missed
 
 
-def export_backup_json() -> str:
-    with get_conn() as conn:
-        data = {
-            "exported_at": datetime.now(LIMA_TZ).isoformat(),
-            "daily_logs": [dict(r) for r in conn.execute("SELECT * FROM daily_logs")],
-            "sessions": [dict(r) for r in conn.execute("SELECT * FROM sessions")],
-            "tasks": [dict(r) for r in conn.execute("SELECT * FROM tasks")],
-            "improvements": [dict(r) for r in conn.execute("SELECT * FROM improvements")],
-            "config": [dict(r) for r in conn.execute("SELECT * FROM config")],
-        }
+def export_backup_json(snap: dict) -> str:
+    data = {
+        "exported_at": datetime.now(LIMA_TZ).isoformat(),
+        "daily_logs": snap["logs"],
+        "sessions": snap["sessions"],
+        "tasks": snap["tasks"],
+        "improvements": snap["improvements"],
+        "config": snap["config"],
+    }
     return json.dumps(data, ensure_ascii=False, indent=2)
 
 
-def import_backup_json(raw_text: str) -> tuple[bool, str]:
+def clear_all_tables(sb: Client) -> None:
+    sb.table("daily_logs").delete().neq("log_date", "__never__").execute()
+    sb.table("sessions").delete().gte("id", 0).execute()
+    sb.table("tasks").delete().gte("id", 0).execute()
+    sb.table("improvements").delete().gte("id", 0).execute()
+    sb.table("config").delete().neq("key", "__never__").execute()
+    sb.table("timer_state").upsert(DEFAULT_TIMER_ROW, on_conflict="id").execute()
+
+
+def import_backup_json(sb: Client, raw_text: str) -> tuple[bool, str]:
     try:
         payload = json.loads(raw_text)
         required = {"daily_logs", "sessions", "tasks", "improvements", "config"}
         if not required.issubset(payload.keys()):
             return False, "El archivo no tiene todas las secciones esperadas."
 
-        with get_conn() as conn:
-            conn.execute("DELETE FROM daily_logs")
-            conn.execute("DELETE FROM sessions")
-            conn.execute("DELETE FROM tasks")
-            conn.execute("DELETE FROM improvements")
-            conn.execute("DELETE FROM config")
+        clear_all_tables(sb)
 
-            for r in payload["daily_logs"]:
-                conn.execute(
-                    "INSERT INTO daily_logs (log_date, front, status, reason, note) VALUES (?, ?, ?, ?, ?)",
-                    (r["log_date"], r["front"], r["status"], r.get("reason", ""), r.get("note", "")),
-                )
-            for r in payload["sessions"]:
-                conn.execute(
-                    "INSERT INTO sessions (log_date, front, minutes, note, created_at) VALUES (?, ?, ?, ?, ?)",
-                    (r["log_date"], r["front"], r["minutes"], r.get("note", ""), r.get("created_at", "")),
-                )
-            for r in payload["tasks"]:
-                conn.execute(
-                    "INSERT INTO tasks (week_num, front, title, due_date, est_min, done, note) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        r["week_num"],
-                        r["front"],
-                        r["title"],
-                        r["due_date"],
-                        r.get("est_min", 20),
-                        r.get("done", 0),
-                        r.get("note", ""),
-                    ),
-                )
-            for r in payload["improvements"]:
-                conn.execute(
-                    "INSERT INTO improvements (log_date, front, text, created_at) VALUES (?, ?, ?, ?)",
-                    (r["log_date"], r["front"], r["text"], r.get("created_at", "")),
-                )
-            for r in payload["config"]:
-                conn.execute(
-                    "INSERT INTO config (key, value) VALUES (?, ?)",
-                    (r["key"], r["value"]),
-                )
-        return True, "Respaldo restaurado correctamente."
+        if payload["daily_logs"]:
+            rows = [
+                {
+                    "log_date": r["log_date"],
+                    "front": r["front"],
+                    "status": r["status"],
+                    "reason": r.get("reason", ""),
+                    "note": r.get("note", ""),
+                }
+                for r in payload["daily_logs"]
+            ]
+            sb.table("daily_logs").upsert(rows, on_conflict="log_date,front").execute()
+
+        if payload["sessions"]:
+            rows = [
+                {
+                    "log_date": r["log_date"],
+                    "front": r["front"],
+                    "minutes": float(r["minutes"]),
+                    "note": r.get("note", ""),
+                    "created_at": r.get("created_at", ""),
+                }
+                for r in payload["sessions"]
+            ]
+            sb.table("sessions").insert(rows).execute()
+
+        if payload["tasks"]:
+            rows = [
+                {
+                    "week_num": int(r["week_num"]),
+                    "front": r["front"],
+                    "title": r["title"],
+                    "due_date": r["due_date"],
+                    "est_min": int(r.get("est_min", 20)),
+                    "done": int(r.get("done", 0)),
+                    "note": r.get("note", ""),
+                }
+                for r in payload["tasks"]
+            ]
+            sb.table("tasks").insert(rows).execute()
+
+        if payload["improvements"]:
+            rows = [
+                {
+                    "log_date": r["log_date"],
+                    "front": r["front"],
+                    "text": r["text"],
+                    "created_at": r.get("created_at", ""),
+                }
+                for r in payload["improvements"]
+            ]
+            sb.table("improvements").insert(rows).execute()
+
+        if payload["config"]:
+            rows = [{"key": r["key"], "value": r["value"]} for r in payload["config"]]
+            sb.table("config").upsert(rows, on_conflict="key").execute()
+
+        return True, "Respaldo restaurado en Supabase correctamente."
     except Exception as exc:
         return False, f"Error al importar respaldo: {exc}"
 
@@ -551,13 +505,6 @@ st.set_page_config(
     layout="centered",
 )
 
-init_db()
-targets = get_config("targets", DEFAULT_TARGETS)
-skill_baselines = get_config("skill_baselines", DEFAULT_SKILL_BASELINES)
-skill_rate = float(get_config("skill_rate", DEFAULT_SKILL_RATE))
-today = today_lima()
-current_week = max(1, min(TOTAL_WEEKS, week_num_for(today)))
-
 st.markdown(
     """
     <style>
@@ -570,6 +517,42 @@ st.markdown(
     """,
     unsafe_allow_html=True,
 )
+
+sb = get_supabase()
+try:
+    snap = load_snapshot(sb)
+    snap = ensure_defaults(sb, snap)
+except Exception as exc:
+    st.error(
+        "No se pudo conectar o leer tus tablas en Supabase. "
+        "Revisa que ejecutaste el SQL en Supabase y que SUPABASE_URL y "
+        "SUPABASE_KEY (clave secreta / service_role) estén bien cargadas en Secrets.\n\n"
+        f"Detalle técnico: {exc}"
+    )
+    st.stop()
+
+cfg_map = {r["key"]: json.loads(r["value"]) for r in snap["config"]}
+targets = cfg_map.get("targets", DEFAULT_TARGETS)
+skill_baselines = cfg_map.get("skill_baselines", DEFAULT_SKILL_BASELINES)
+skill_rate = float(cfg_map.get("skill_rate", DEFAULT_SKILL_RATE))
+
+logs_df = pd.DataFrame(snap["logs"])
+sessions_df = pd.DataFrame(snap["sessions"])
+tasks_df = pd.DataFrame(snap["tasks"])
+improvements_df = pd.DataFrame(snap["improvements"])
+
+logs_map = {
+    (r["log_date"], r["front"]): r for r in snap["logs"]
+}
+
+mins_today_map = {f: 0.0 for f in FRONTS}
+today = today_lima()
+today_iso = today.isoformat()
+for r in snap["sessions"]:
+    if r["log_date"] == today_iso and r["front"] in mins_today_map:
+        mins_today_map[r["front"]] += float(r["minutes"])
+
+current_week = max(1, min(TOTAL_WEEKS, week_num_for(today)))
 
 st.title("Mis 3 Frentes")
 st.caption(
@@ -586,7 +569,10 @@ tab_hoy, tab_semana, tab_timer, tab_progreso, tab_ajustes = st.tabs(
 # ---------------------------------------------------------------------------
 with tab_hoy:
     if today.weekday() == 6:
-        st.info("Domingo de descanso. No cuenta para racha ni para faltas, pero puedes registrar avance opcional si te provoca.")
+        st.info(
+            "Domingo de descanso. No cuenta para racha ni para faltas, "
+            "pero puedes registrar avance opcional si te provoca."
+        )
 
     heavy_mode = st.toggle(
         "Modo día pesado (regla mínima)",
@@ -600,8 +586,11 @@ with tab_hoy:
     front_snapshots = []
 
     for f in FRONTS:
-        log = get_daily_log(today, f)
-        mins_done = minutes_by_date_front(today, f)
+        log = logs_map.get(
+            (today_iso, f),
+            {"log_date": today_iso, "front": f, "status": "pendiente", "reason": "", "note": ""},
+        )
+        mins_done = mins_today_map.get(f, 0.0)
         goal = targets[f]["min"] if heavy_mode else targets[f]["base"]
         total_target_min += goal
         total_done_min += mins_done
@@ -611,7 +600,7 @@ with tab_hoy:
 
     remaining_fronts = 3 - done_count
     remaining_min = max(0, int(round(total_target_min - total_done_min)))
-    streak = compute_streak(today)
+    streak = compute_streak(logs_df, today)
 
     c1, c2, c3 = st.columns(3)
     c1.metric("Frentes que faltan", f"{remaining_fronts}/3")
@@ -632,16 +621,17 @@ with tab_hoy:
 
             b1, b2, b3, b4 = st.columns(4)
             if b1.button("Mínimo ✓", key=f"hoy_min_{f}"):
-                upsert_daily_log(today, f, "minimo", "", log["note"])
+                upsert_daily_log(sb, today, f, "minimo", "", log["note"])
                 st.rerun()
             if b2.button("Base ✓", key=f"hoy_base_{f}"):
-                upsert_daily_log(today, f, "base", "", log["note"])
+                upsert_daily_log(sb, today, f, "base", "", log["note"])
                 st.rerun()
             if b3.button("Pendiente", key=f"hoy_pen_{f}"):
-                upsert_daily_log(today, f, "pendiente", "", log["note"])
+                upsert_daily_log(sb, today, f, "pendiente", "", log["note"])
                 st.rerun()
             if b4.button("Faltó", key=f"hoy_fal_{f}"):
                 upsert_daily_log(
+                    sb,
                     today,
                     f,
                     "falto",
@@ -663,7 +653,8 @@ with tab_hoy:
                     key=f"reason_{f}",
                 )
                 if reason != log["reason"]:
-                    upsert_daily_log(today, f, "falto", reason, log["note"])
+                    upsert_daily_log(sb, today, f, "falto", reason, log["note"])
+                    st.rerun()
 
             with st.expander("Sumar minutos manuales o anotar avance"):
                 with st.form(key=f"quick_log_{f}"):
@@ -677,7 +668,7 @@ with tab_hoy:
                     note = st.text_input("Nota breve (opcional)", value=log["note"])
                     submitted = st.form_submit_button("Registrar sesión")
                     if submitted:
-                        new_st = add_session(today, f, float(add_min), note, targets)
+                        new_st = add_session(sb, today, f, float(add_min), note, targets)
                         st.success(f"Guardado: +{add_min} min en {f} ({STATUS_LABELS[new_st]}).")
                         st.rerun()
 
@@ -692,12 +683,10 @@ with tab_semana:
         format_func=lambda w: f"Semana {w} ({fmt_date(week_bounds(w)[0])} – {fmt_date(week_bounds(w)[1])})",
     )
 
-    # Panel de pendientes / faltas anteriores
-    missed_days = find_missed_items(today)
-    all_tasks = fetch_tasks()
+    missed_days = find_missed_items(logs_df, today)
     overdue_tasks = (
-        all_tasks[(all_tasks["done"] == 0) & (all_tasks["due_date"] < today.isoformat())]
-        if not all_tasks.empty
+        tasks_df[(tasks_df["done"] == 0) & (tasks_df["due_date"] < today_iso)]
+        if not tasks_df.empty
         else pd.DataFrame()
     )
 
@@ -705,7 +694,7 @@ with tab_semana:
     if total_alerts > 0:
         with st.expander(f"Algo faltó cumplir ({total_alerts} aviso/s)", expanded=True):
             if missed_days:
-                st.caption("Días anteriores pendientes o marcados como faltó (puedes recuperarlos con mínimo o cerrarlos):")
+                st.caption("Días anteriores pendientes o marcados como faltó:")
                 for item in missed_days[:12]:
                     mc1, mc2, mc3 = st.columns([2.8, 1.1, 1.0])
                     extra = f" · {item['reason']}" if item["reason"] else ""
@@ -714,10 +703,11 @@ with tab_semana:
                         f"({STATUS_LABELS[item['status']]}{extra})"
                     )
                     if mc2.button("Mínimo ✓", key=f"rec_{item['iso']}_{item['front']}"):
-                        upsert_daily_log(item["date"], item["front"], "minimo", "", "Recuperado")
+                        upsert_daily_log(sb, item["date"], item["front"], "minimo", "", "Recuperado")
                         st.rerun()
                     if mc3.button("Cerrar", key=f"cls_{item['iso']}_{item['front']}"):
                         upsert_daily_log(
+                            sb,
                             item["date"],
                             item["front"],
                             "cerrado",
@@ -729,23 +719,20 @@ with tab_semana:
             if not overdue_tasks.empty:
                 st.caption("Tareas semanales vencidas:")
                 for _, row in overdue_tasks.iterrows():
+                    tid = int(row["id"])
                     tc1, tc2, tc3 = st.columns([2.8, 1.1, 1.0])
                     tc1.write(f"**{row['title']}** ({row['front']} · {row['due_date']})")
-                    if tc2.button("Hecho ✓", key=f"ov_done_{row['id']}"):
-                        with get_conn() as conn:
-                            conn.execute("UPDATE tasks SET done = 1 WHERE id = ?", (int(row["id"]),))
+                    if tc2.button("Hecho ✓", key=f"ov_done_{tid}"):
+                        sb.table("tasks").update({"done": 1}).eq("id", tid).execute()
                         st.rerun()
-                    if tc3.button("Hoy", key=f"ov_mov_{row['id']}"):
-                        with get_conn() as conn:
-                            conn.execute(
-                                "UPDATE tasks SET due_date = ?, week_num = ? WHERE id = ?",
-                                (today.isoformat(), current_week, int(row["id"])),
-                            )
+                    if tc3.button("Hoy", key=f"ov_mov_{tid}"):
+                        sb.table("tasks").update(
+                            {"due_date": today_iso, "week_num": current_week}
+                        ).eq("id", tid).execute()
                         st.rerun()
     else:
         st.success("Sin faltas ni tareas vencidas abiertas.")
 
-    # Agregar nuevo pendiente
     with st.expander("Agregar pendiente a esta semana"):
         w_start, w_end = week_bounds(w_selected)
         default_due = today if w_start <= today <= w_end else w_start
@@ -754,28 +741,36 @@ with tab_semana:
             t_title = st.text_input("Pendiente concreto")
             t_c1, t_c2 = st.columns(2)
             t_due = t_c1.date_input("Fecha límite", value=default_due)
-            t_est = t_c2.number_input("Tiempo estimado (min)", min_value=5, max_value=240, value=25, step=5)
+            t_est = t_c2.number_input(
+                "Tiempo estimado (min)", min_value=5, max_value=240, value=25, step=5
+            )
             t_submit = st.form_submit_button("Guardar pendiente")
             if t_submit:
                 if t_title.strip():
-                    with get_conn() as conn:
-                        conn.execute(
-                            """
-                            INSERT INTO tasks (week_num, front, title, due_date, est_min, done)
-                            VALUES (?, ?, ?, ?, ?, 0)
-                            """,
-                            (w_selected, t_front, t_title.strip(), t_due.isoformat(), int(t_est)),
-                        )
+                    sb.table("tasks").insert(
+                        {
+                            "week_num": int(w_selected),
+                            "front": t_front,
+                            "title": t_title.strip(),
+                            "due_date": t_due.isoformat(),
+                            "est_min": int(t_est),
+                            "done": 0,
+                            "note": "",
+                        }
+                    ).execute()
                     st.rerun()
                 else:
                     st.warning("Escribe el título del pendiente.")
 
-    # Filtros y lista semanal
     f_col1, f_col2 = st.columns(2)
     filter_front = f_col1.selectbox("Filtrar por frente", ["Todos"] + FRONTS)
     filter_status = f_col2.selectbox("Estado", ["Todos", "Pendientes", "Completados"])
 
-    week_df = fetch_tasks(w_selected)
+    week_df = (
+        tasks_df[tasks_df["week_num"] == w_selected].copy()
+        if not tasks_df.empty
+        else pd.DataFrame()
+    )
     if filter_front != "Todos" and not week_df.empty:
         week_df = week_df[week_df["front"] == filter_front]
     if filter_status == "Pendientes" and not week_df.empty:
@@ -800,11 +795,7 @@ with tab_semana:
                     label_visibility="collapsed",
                 )
                 if checked != is_done:
-                    with get_conn() as conn:
-                        conn.execute(
-                            "UPDATE tasks SET done = ? WHERE id = ?",
-                            (1 if checked else 0, tid),
-                        )
+                    sb.table("tasks").update({"done": 1 if checked else 0}).eq("id", tid).execute()
                     st.rerun()
 
                 title_md = f"~~{row['title']}~~" if is_done else f"**{row['title']}**"
@@ -812,17 +803,18 @@ with tab_semana:
                     f"{title_md}\n\n{row['front']} · {fmt_date(due_d)} · {row['est_min']} min{overdue_tag}"
                 )
                 if rcol.button("🗑️", key=f"del_task_{tid}"):
-                    with get_conn() as conn:
-                        conn.execute("DELETE FROM tasks WHERE id = ?", (tid,))
+                    sb.table("tasks").delete().eq("id", tid).execute()
                     st.rerun()
 
 # ---------------------------------------------------------------------------
 # TAB 3: CRONÓMETRO
 # ---------------------------------------------------------------------------
 with tab_timer:
-    ts = get_timer_state()
+    ts = snap["timer"][0]
     running = bool(ts["running"])
-    elapsed = float(ts["accumulated_sec"]) + (time.time() - float(ts["start_epoch"]) if running else 0.0)
+    elapsed = float(ts["accumulated_sec"]) + (
+        time.time() - float(ts["start_epoch"]) if running else 0.0
+    )
 
     sel_front = st.selectbox(
         "Frente activo",
@@ -840,14 +832,19 @@ with tab_timer:
     sel_mode = "countdown" if sel_mode_label == "Cuenta regresiva" else "stopwatch"
 
     presets = [5, 10, 15, 20, 25, 40, 45]
-    default_preset = int(ts["target_sec"] // 60) if int(ts["target_sec"] // 60) in presets else targets[sel_front]["base"]
+    options = sorted(set(presets + [targets[sel_front]["base"], targets[sel_front]["min"]]))
+    default_preset = (
+        int(ts["target_sec"] // 60)
+        if int(ts["target_sec"] // 60) in options
+        else targets[sel_front]["base"]
+    )
+    default_idx = options.index(default_preset) if default_preset in options else 0
+
     if sel_mode == "countdown":
         target_min = st.selectbox(
             "Duración objetivo (min)",
-            sorted(set(presets + [targets[sel_front]["base"], targets[sel_front]["min"]])),
-            index=sorted(set(presets + [targets[sel_front]["base"], targets[sel_front]["min"]])).index(default_preset)
-            if default_preset in sorted(set(presets + [targets[sel_front]["base"], targets[sel_front]["min"]]))
-            else 0,
+            options,
+            index=default_idx,
             disabled=running,
         )
         target_sec = int(target_min * 60)
@@ -866,10 +863,10 @@ with tab_timer:
         if running:
             st.caption(
                 f"En marcha ({ts['front']}). Puedes bloquear la pantalla del celular; "
-                "al volver toca **Actualizar reloj** y el tiempo real seguirá exacto."
+                "al volver toca **Actualizar** y el tiempo real seguirá exacto."
             )
             if sel_mode == "countdown" and elapsed >= target_sec:
-                st.success("Completaste el tiempo objetivo. Toca **Finalizar y guardar**.")
+                st.success("Completaste el tiempo objetivo. Toca **Guardar**.")
         else:
             st.caption(f"Acumulado actual: {fmt_mmss(elapsed)}")
 
@@ -877,18 +874,18 @@ with tab_timer:
     if not running:
         start_lbl = "Reanudar" if elapsed > 0 else "Iniciar"
         if tb1.button(start_lbl):
-            save_timer_state(sel_front, sel_mode, target_sec, 1, time.time(), elapsed)
+            save_timer_state(sb, sel_front, sel_mode, target_sec, 1, time.time(), elapsed)
             st.rerun()
     else:
         if tb1.button("Pausar"):
-            save_timer_state(ts["front"], ts["mode"], ts["target_sec"], 0, 0.0, elapsed)
+            save_timer_state(sb, ts["front"], ts["mode"], ts["target_sec"], 0, 0.0, elapsed)
             st.rerun()
 
     if tb2.button("Actualizar"):
         st.rerun()
 
     if tb3.button("Reiniciar"):
-        save_timer_state(sel_front, sel_mode, target_sec, 0, 0.0, 0.0)
+        save_timer_state(sb, sel_front, sel_mode, target_sec, 0, 0.0, 0.0)
         st.rerun()
 
     session_note = st.text_input("Nota de la sesión (opcional)", key="timer_note_input")
@@ -897,18 +894,17 @@ with tab_timer:
             st.warning("Registra al menos 30 segundos para guardar la sesión.")
         else:
             mins_real = max(1.0, round(elapsed / 60.0, 1))
-            active_f = ts["front"] if running or ts["accumulated_sec"] > 0 else sel_front
-            new_st = add_session(today, active_f, mins_real, session_note, targets)
-            save_timer_state(active_f, sel_mode, target_sec, 0, 0.0, 0.0)
+            active_f = ts["front"] if running or float(ts["accumulated_sec"]) > 0 else sel_front
+            new_st = add_session(sb, today, active_f, mins_real, session_note, targets)
+            save_timer_state(sb, active_f, sel_mode, target_sec, 0, 0.0, 0.0)
             st.success(f"Sesión guardada: {mins_real:.1f} min en {active_f} ({STATUS_LABELS[new_st]}).")
             st.rerun()
 
     st.subheader("Últimas sesiones registradas")
-    sess_df = fetch_all_sessions()
-    if sess_df.empty:
+    if sessions_df.empty:
         st.info("Aún no hay sesiones cronometradas.")
     else:
-        show_df = sess_df[["log_date", "front", "minutes", "note"]].head(12).rename(
+        show_df = sessions_df[["log_date", "front", "minutes", "note"]].head(12).rename(
             columns={"log_date": "Fecha", "front": "Frente", "minutes": "Min", "note": "Nota"}
         )
         st.dataframe(show_df, hide_index=True)
@@ -918,7 +914,7 @@ with tab_timer:
 # ---------------------------------------------------------------------------
 with tab_progreso:
     st.subheader("Evolución de tus 5 habilidades")
-    skills_df = compute_skill_scores(skill_baselines, skill_rate)
+    skills_df = compute_skill_scores(sessions_df, skill_baselines, skill_rate)
     st.caption(
         f"Cada minuto registrado en sesiones suma {skill_rate:.3f} puntos repartidos entre las habilidades "
         "ligadas a ese frente (lento y realista, sin saltos ficticios)."
@@ -928,12 +924,11 @@ with tab_progreso:
     st.bar_chart(chart_skills)
 
     st.subheader("Minutos invertidos por frente (últimos 14 días)")
-    sess_all = fetch_all_sessions()
-    if sess_all.empty:
+    if sessions_df.empty:
         st.info("Registra sesiones para ver tu gráfico de tiempo ejecutado.")
     else:
         cutoff = (today - timedelta(days=13)).isoformat()
-        recent = sess_all[sess_all["log_date"] >= cutoff]
+        recent = sessions_df[sessions_df["log_date"] >= cutoff]
         if recent.empty:
             st.info("No hay sesiones en los últimos 14 días.")
         else:
@@ -950,11 +945,9 @@ with tab_progreso:
         key="prog_week_sel",
     )
     ws, _ = week_bounds(mat_week)
-    logs_all = fetch_all_logs()
-    status_lookup = {}
-    if not logs_all.empty:
-        for _, r in logs_all.iterrows():
-            status_lookup[(r["log_date"], r["front"])] = r["status"]
+    status_lookup = {
+        (r["log_date"], r["front"]): r["status"] for r in snap["logs"]
+    }
 
     short_map = {
         "pendiente": "—",
@@ -966,7 +959,7 @@ with tab_progreso:
     rows_mat = []
     for f in FRONTS:
         row_d = {"Frente": f}
-        for i in range(6):  # Lunes a Sábado
+        for i in range(6):
             d = ws + timedelta(days=i)
             col_name = f"{DIAS_CORTOS[i]} {d.day}"
             if d < PLAN_START or d > PLAN_END:
@@ -977,10 +970,10 @@ with tab_progreso:
     st.dataframe(pd.DataFrame(rows_mat), hide_index=True)
 
     st.subheader("Motivos cuando algo faltó")
-    if logs_all.empty or logs_all[logs_all["status"] == "falto"].empty:
+    if logs_df.empty or logs_df[logs_df["status"] == "falto"].empty:
         st.info("Sin faltas registradas por ahora.")
     else:
-        falto_df = logs_all[logs_all["status"] == "falto"].copy()
+        falto_df = logs_df[logs_df["status"] == "falto"].copy()
         falto_df["reason"] = falto_df["reason"].replace("", "Sin especificar")
         rcount = falto_df.groupby("reason").size().reset_index(name="Veces")
         rcount = rcount.sort_values("Veces", ascending=False)
@@ -992,29 +985,28 @@ with tab_progreso:
         imp_text = st.text_input("¿Qué hiciste mejor o qué notaste hoy?")
         if st.form_submit_button("Guardar mejora"):
             if imp_text.strip():
-                with get_conn() as conn:
-                    conn.execute(
-                        "INSERT INTO improvements (log_date, front, text, created_at) VALUES (?, ?, ?, ?)",
-                        (
-                            today.isoformat(),
-                            imp_front,
-                            imp_text.strip(),
-                            datetime.now(LIMA_TZ).strftime("%Y-%m-%d %H:%M"),
-                        ),
-                    )
+                sb.table("improvements").insert(
+                    {
+                        "log_date": today_iso,
+                        "front": imp_front,
+                        "text": imp_text.strip(),
+                        "created_at": datetime.now(LIMA_TZ).strftime("%Y-%m-%d %H:%M"),
+                    }
+                ).execute()
                 st.rerun()
 
-    imp_df = fetch_improvements()
-    if imp_df.empty:
+    if improvements_df.empty:
         st.info("Todavía no hay mejoras anotadas.")
     else:
-        for _, r in imp_df.head(15).iterrows():
+        for _, r in improvements_df.head(15).iterrows():
             st.markdown(f"- **{r['log_date']} · {r['front']}:** {r['text']}")
 
 # ---------------------------------------------------------------------------
 # TAB 5: AJUSTES Y RESPALDOS
 # ---------------------------------------------------------------------------
 with tab_ajustes:
+    st.success("Base de datos conectada a Supabase.")
+
     st.subheader("Metas diarias (minutos)")
     with st.form("targets_form"):
         new_targets = {}
@@ -1036,7 +1028,7 @@ with tab_ajustes:
             )
             new_targets[f] = {"base": int(base_v), "min": int(min_v)}
         if st.form_submit_button("Guardar metas"):
-            set_config("targets", new_targets)
+            set_config(sb, "targets", new_targets)
             st.success("Metas actualizadas.")
             st.rerun()
 
@@ -1060,33 +1052,32 @@ with tab_ajustes:
             format="%.3f",
         )
         if st.form_submit_button("Guardar habilidades"):
-            set_config("skill_baselines", new_baselines)
-            set_config("skill_rate", float(new_rate))
+            set_config(sb, "skill_baselines", new_baselines)
+            set_config(sb, "skill_rate", float(new_rate))
             st.success("Habilidades actualizadas.")
             st.rerun()
 
     st.subheader("Respaldo y exportación")
     st.download_button(
         "Descargar respaldo JSON",
-        data=export_backup_json().encode("utf-8"),
-        file_name=f"mis_3_frentes_backup_{today.isoformat()}.json",
+        data=export_backup_json(snap).encode("utf-8"),
+        file_name=f"mis_3_frentes_backup_{today_iso}.json",
         mime="application/json",
     )
 
-    sess_export = fetch_all_sessions()
-    if not sess_export.empty:
-        csv_bytes = sess_export.to_csv(index=False).encode("utf-8-sig")
+    if not sessions_df.empty:
+        csv_bytes = sessions_df.to_csv(index=False).encode("utf-8-sig")
         st.download_button(
             "Exportar sesiones CSV (Excel)",
             data=csv_bytes,
-            file_name=f"sesiones_3_frentes_{today.isoformat()}.csv",
+            file_name=f"sesiones_3_frentes_{today_iso}.csv",
             mime="text/csv",
         )
 
     uploaded = st.file_uploader("Restaurar desde JSON", type=["json"])
     if uploaded is not None:
         if st.button("Aplicar respaldo"):
-            ok, msg = import_backup_json(uploaded.read().decode("utf-8"))
+            ok, msg = import_backup_json(sb, uploaded.read().decode("utf-8"))
             if ok:
                 st.success(msg)
                 st.rerun()
@@ -1096,8 +1087,6 @@ with tab_ajustes:
     st.subheader("Reinicio completo")
     confirm_reset = st.checkbox("Confirmo que quiero borrar todos los registros y empezar de cero")
     if st.button("Borrar datos y reiniciar", disabled=not confirm_reset):
-        if DB_PATH.exists():
-            DB_PATH.unlink()
-        init_db()
-        st.success("Base de datos reiniciada.")
+        clear_all_tables(sb)
+        st.success("Base de datos reiniciada en Supabase.")
         st.rerun()
